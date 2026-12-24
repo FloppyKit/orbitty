@@ -1,0 +1,425 @@
+//! Habitat snapshot sync — claim / unclaim / layout apply (DIET-HABITAT).
+//!
+//! Extracted from habitat_mac/mod.rs (`do_sync` + pose-event flush).
+
+#![allow(unexpected_cfgs)]
+
+use objc::runtime::Object;
+use objc::{msg_send, sel, sel_impl};
+use std::collections::HashMap;
+
+use super::audio;
+use super::todo_tree;
+use super::sync_budget;
+use super::sync_pose;
+use super::sync_still;
+use super::sync_roster;
+use super::sync_spawn;
+use super::pose::{
+    door_word, droid_glance, pose_for, sticky_pose, Pose, HOME_HIDE_X,
+};
+use super::{
+    color_for, effective_radius, emit_walked_off, ensure_pack_loaded,
+    layout_beings, layout_decor, load_pack_frames, load_worlds, lock, locked_projection,
+    locked_projection_str, make_being, panel_set_frame, primary_screen_id, unload_dead_packs,
+    Being, HabitatPlanet, HabitatSnapshot, NSRect, VIEW_PADDING,
+};
+
+pub(crate) fn do_sync(snapshot: &HabitatSnapshot) {
+    // Pose transitions are collected under the lock and appended to the
+    // event log AFTER the lock drops, on a background thread — jsonl IO
+    // never runs on the AppKit thread inside the habitat lock (that was
+    // the second half of the board-drag beach ball). A missed pose line
+    // beats a stalled UI.
+    let mut pose_events: Vec<(String, String, Pose, Pose)> = Vec::new();
+    let mut h = lock();
+    load_worlds(&mut h);
+    // Re-arm the once-only Done fast-forward: the set tracks entries that
+    // already emitted; an entry whose card leaves Done (uncheck, new open
+    // card) drops out so its next Done emits again.
+    {
+        let done_ids: std::collections::HashSet<&str> = snapshot
+            .planets
+            .iter()
+            .flat_map(|p| p.entries.iter())
+            .filter(|e| pose_for(e) == Pose::WalkOff)
+            .map(|e| e.id.as_str())
+            .collect();
+        h.walkoff_fast.retain(|id| done_ids.contains(id.as_str()));
+    }
+    let scale = if snapshot.sprite_scale <= 0.0 {
+        1.0
+    } else {
+        snapshot.sprite_scale.clamp(0.5, 1.25)
+    };
+    h.sprite_scale = scale;
+    // A drift toggle flip persists live marble x/y at once — the orbit
+    // path never dirties, so a toggle would otherwise lose the drifted
+    // positions until quit.
+    if h.marble_drift != snapshot.marble_drift {
+        h.worlds_dirty = true;
+    }
+    h.marble_drift = snapshot.marble_drift;
+    h.planet_names = if snapshot.all_planets.is_empty() {
+        snapshot
+            .planets
+            .iter()
+            .map(|p| (p.project_id.clone(), p.name.clone()))
+            .collect()
+    } else {
+        snapshot
+            .all_planets
+            .iter()
+            .map(|p| (p.project_id.clone(), p.name.clone()))
+            .collect()
+    };
+    for planet in h.planets.values_mut() {
+        if (planet.sprite_scale - scale).abs() > 0.001 {
+            planet.sprite_scale = scale;
+            layout_beings(planet);
+        }
+    }
+    // User packs: first sync and every import/remove reloads frame art.
+    // A reload re-indexes pack_frames, so Being.pack indices built before
+    // it are stale — the pose-only fast path below must not reuse them.
+    let packs_reloaded = !h.packs_loaded;
+    if !h.packs_loaded {
+        h.packs_loaded = true;
+        load_pack_frames(&mut h);
+    }
+
+    // Tear down panels for projects that left the habitat.
+    let incoming: Vec<&str> = snapshot.planets.iter().map(|p| p.project_id.as_str()).collect();
+    let stale: Vec<String> = h
+        .planets
+        .keys()
+        .filter(|k| !incoming.contains(&k.as_str()))
+        .cloned()
+        .collect();
+    for project_id in stale {
+        if let Some(mut planet) = h.planets.remove(&project_id) {
+            audio::stop_audio(&mut planet);
+            unsafe {
+                let panel = planet.panel as *mut Object;
+                let _: () = msg_send![panel, orderOut: std::ptr::null::<Object>()];
+                let _: () = msg_send![panel, release];
+            }
+        }
+    }
+
+    let Some(primary_id) = primary_screen_id() else {
+        return;
+    };
+
+    let (force_marble, mut marble_panels) = sync_budget::apply_budgets(&mut h, snapshot);
+
+    for HabitatPlanet {
+        project_id,
+        name,
+        collapsed,
+        entries,
+        board_cards,
+        todo_trees,
+    } in &snapshot.planets
+    {
+        // Effective collapse: the snapshot's flag, or a cap-3 victim this
+        // sync. Collapsed layout stays empty — marbles are bare.
+        let collapsed_eff = *collapsed || force_marble.contains(project_id);
+        let radius = effective_radius(h.worlds.get(project_id), collapsed_eff);
+        let side = (radius + VIEW_PADDING) * 2.0;
+        let color = color_for(project_id);
+
+        // Claimed windows are walkers. Parked zombies are dots.
+        // Marbles stay bare.
+        let (walker_entries, dot_entries) =
+            sync_roster::classify(entries, collapsed_eff);
+
+        // a Done entry that gets no walker to walk off
+        // (marble planet, or a parked dot) evicts immediately — fast-
+        // forward, never a phantom walk. Walkers holding a Done card walk
+        // off visibly; anim_tick emits at the rim. CADENCE-FIX: the fast-
+        // forward fires ONCE per Done spell (walkoff_fast), not on every
+        // sync while the rail's unclaim round-trips.
+        let walking_ids: std::collections::HashSet<&str> =
+            walker_entries.iter().map(|e| e.id.as_str()).collect();
+        for e in entries.iter() {
+            if pose_for(e) == Pose::WalkOff
+                && !walking_ids.contains(e.id.as_str())
+                && h.walkoff_fast.insert(e.id.clone())
+            {
+                emit_walked_off(&e.id);
+            }
+        }
+
+        // CADENCE-FIX pose-only fast path: same walker/dot set, same
+        // being-defining fields — only the board card fields moved (a
+        // board drag). Skip the Being rebuild entirely: no make_being, no
+        // icon re-decode, no pack re-lookup; poses update in place below
+        // and roam state (positions) stays.
+        let pose_only = !packs_reloaded
+            && h.planets.get(project_id).is_some_and(|planet| {
+                planet.walker_entries.len() == walker_entries.len()
+                    && planet.dot_entries.len() == dot_entries.len()
+                    && planet
+                        .walker_entries
+                        .iter()
+                        .zip(walker_entries.iter())
+                        .all(|(a, b)| sync_pose::being_fields_eq(a, b))
+                    && planet
+                        .dot_entries
+                        .iter()
+                        .zip(dot_entries.iter())
+                        .all(|(a, b)| sync_pose::being_fields_eq(a, b))
+            });
+
+        // Beings are built before borrowing the planet: make_being needs the
+        // shared icon cache.
+        let built = if pose_only {
+            None
+        } else {
+            let walkers: Vec<Being> = walker_entries
+                .iter()
+                .map(|e| make_being(&mut h, e))
+                .collect();
+            let dots: Vec<Being> = dot_entries.iter().map(|e| make_being(&mut h, e)).collect();
+            // Lazy packs (GO-ORBITTY-PLANET-BUDGET): decode a sprite pack only
+            // when an EXPANDED planet wears it this sync. Marbles never load a
+            // pack — their being lists are empty, so this never fires for them.
+            if !collapsed_eff {
+                for idx in walkers.iter().filter_map(|b| b.pack) {
+                    ensure_pack_loaded(&mut h, idx);
+                }
+            }
+            Some((walkers, dots))
+        };
+
+        let decor = h.worlds.get(project_id).cloned();
+        if let Some(planet) = h.planets.get_mut(project_id) {
+            planet.name = name.clone();
+            // WORLD-TOWN: the board blit's ticks ride the snapshot; a
+            // board drag changes them without touching any being field,
+            // so this dirties the view on its own (pose-only path too).
+            let board_changed = planet.board_cards != *board_cards;
+            planet.board_cards = board_cards.clone();
+            planet.tree_grow_days = snapshot.tree_grow_days;
+            todo_tree::sync_chores(planet, project_id, todo_trees);
+            planet.todo_trees = todo_trees.clone();
+            todo_tree::layout(planet);
+            let want_proj = locked_projection(collapsed_eff);
+            let proj_changed = planet.projection != want_proj;
+            planet.projection = want_proj;
+            if let Some(w) = decor {
+                // LEFTOVER hitch: layout_decor only when the décor itself
+                // moved — a board drag / tick sync re-runs the frame math
+                // for nothing otherwise.
+                let decor_changed = planet.plants != w.plants
+                    || planet.mushrooms != w.mushrooms
+                    || planet.buildings != w.buildings
+                    || planet.boombox_pos != w.boombox_pos
+                    || planet.boombox != w.boombox
+                    || planet.beach_ball != w.beach_ball;
+                if decor_changed {
+                    planet.plants = w.plants;
+                    planet.mushrooms = w.mushrooms;
+                    planet.buildings = w.buildings;
+                    planet.boombox_pos = w.boombox_pos;
+                    planet.boombox = w.boombox;
+                    // the beach-ball toggle rides the
+                    // same mirror; a sync that turns it off hides the live
+                    // ball at once.
+                    planet.beach_ball = w.beach_ball;
+                    if !planet.beach_ball {
+                        planet.ball = None;
+                    }
+                    layout_decor(planet);
+                }
+            }
+            let geometry_changed = planet.radius != radius || planet.is_marble != collapsed_eff;
+            if geometry_changed {
+                // Marble ↔ planet swap: resize the panel around its center so
+                // the world stays where the user put it (keeps stack order).
+                unsafe {
+                    let panel = planet.panel as *mut Object;
+                    let view = planet.view as *mut Object;
+                    let frame: NSRect = msg_send![panel, frame];
+                    panel_set_frame(
+                        panel,
+                        NSRect::new(
+                            frame.mid_x() - side / 2.0,
+                            frame.mid_y() - side / 2.0,
+                            side,
+                            side,
+                        ),
+                        true,
+                    );
+                    let _: () = msg_send![view, setFrame: NSRect::new(0.0, 0.0, side, side)];
+                }
+                planet.radius = radius;
+                planet.is_marble = collapsed_eff;
+                // Marble ↔ planet swap drops any fake-Z orbit state; an
+                // expanded planet never translates or scales.
+                planet.orbit = None;
+                planet.marble_scale = 1.0;
+            }
+            match built {
+                // Pose-only fast path: update poses in place (sticky
+                // WalkOff), keep every Being and all roam state.
+                None => {
+                    let mut any_pose = false;
+                    for (b, e) in planet.walkers.iter_mut().zip(walker_entries.iter()) {
+                        b.minimized = e.minimized;
+                        let next = sticky_pose(b.pose, pose_for(e));
+                        let glance = droid_glance(e);
+                        let word = door_word(e);
+                        if next != b.pose {
+                            pose_events.push((
+                                project_id.clone(),
+                                b.entry_id.clone(),
+                                b.pose,
+                                next,
+                            ));
+                            b.pose = next;
+                            any_pose = true;
+                        }
+                        if glance != b.droid_glance {
+                            b.droid_glance = glance;
+                            any_pose = true;
+                        }
+                        // A word that lands or lifts with the same
+                        // glance (door "working" vs a saved doing row)
+                        // still has to redraw, or the dot goes stale.
+                        if word != b.door_word {
+                            b.door_word = word;
+                            any_pose = true;
+                        }
+                    }
+                    for (b, e) in planet.dots.iter_mut().zip(dot_entries.iter()) {
+                        b.minimized = e.minimized;
+                    }
+                    planet.walker_entries =
+                        walker_entries.iter().map(|e| (*e).clone()).collect();
+                    planet.dot_entries = dot_entries.iter().map(|e| (*e).clone()).collect();
+                    if geometry_changed || proj_changed {
+                        layout_beings(planet);
+                    }
+                    if any_pose || geometry_changed || proj_changed || board_changed {
+                        unsafe {
+                            let view = planet.view as *mut Object;
+                            let _: () = msg_send![view, setNeedsDisplay: true];
+                        }
+                    }
+                }
+                Some((mut walkers, dots)) => {
+                    // one event per pose transition (first
+                    // appearances stay silent — the claim event already exists, and
+                    // a restart never replays a backlog into the log).
+                    let prev_poses: HashMap<String, Pose> = planet
+                        .walkers
+                        .iter()
+                        .map(|b| (b.entry_id.clone(), b.pose))
+                        .collect();
+                    // CADENCE-FIX: a walk-off in flight survives a blank
+                    // card-status blip — never Roam mid-walk.
+                    for b in walkers.iter_mut() {
+                        if let Some(&prev) = prev_poses.get(&b.entry_id) {
+                            b.pose = sticky_pose(prev, b.pose);
+                        }
+                    }
+                    planet.color = color;
+                    planet.walkers = walkers;
+                    planet.dots = dots;
+                    planet.walker_entries =
+                        walker_entries.iter().map(|e| (*e).clone()).collect();
+                    planet.dot_entries = dot_entries.iter().map(|e| (*e).clone()).collect();
+                    layout_beings(planet);
+                    for b in &planet.walkers {
+                        if let Some(prev) = prev_poses.get(&b.entry_id) {
+                            if *prev != b.pose {
+                                pose_events.push((
+                                    project_id.clone(),
+                                    b.entry_id.clone(),
+                                    *prev,
+                                    b.pose,
+                                ));
+                            }
+                        }
+                    }
+                    unsafe {
+                        let view = planet.view as *mut Object;
+                        let _: () = msg_send![view, setNeedsDisplay: true];
+                    }
+                }
+            }
+        } else {
+            match sync_spawn::materialize(
+                &mut h,
+                project_id,
+                name,
+                collapsed_eff,
+                marble_panels,
+                &primary_id,
+                radius,
+                side,
+                color,
+                built,
+                &walker_entries,
+                &dot_entries,
+                board_cards,
+                todo_trees,
+                snapshot.tree_grow_days,
+            ) {
+                sync_spawn::Fresh::Skip => continue,
+                sync_spawn::Fresh::Panel { marble } => {
+                    if marble {
+                        marble_panels += 1;
+                    }
+                }
+            }
+        }
+        // heal worlds.json so a leftover "flat"
+        // expanded save does not linger. Live disc never reads this.
+        if let Some(w) = h.worlds.get_mut(project_id) {
+            let want = locked_projection_str(collapsed_eff);
+            if w.projection != want {
+                w.projection = want.to_string();
+                h.worlds_dirty = true;
+            }
+        }
+    }
+    // walked-off re-delivery + Reduce Motion
+    // fast-forward. anim_tick emits when a Done walker crosses the hide
+    // line; this pass re-emits on every sync while one lingers hidden (the
+    // rail's handler is idempotent, so a missed first emit heals here).
+    // Under Reduce Motion there is no walk to narrate — Done walkers snap
+    // past the hide line at once instead of freezing mid-disc.
+    let reduce_motion = h.reduce_motion;
+    for planet in h.planets.values_mut() {
+        if planet.is_marble {
+            continue;
+        }
+        // Under Reduce Motion anim_tick never steps — snap station poses
+        // in place. The world stays truthful, just still.
+        if reduce_motion {
+            sync_still::snap_stations(planet);
+        }
+        let done_ids: Vec<String> = planet
+            .walkers
+            .iter()
+            .filter(|b| b.pose == Pose::WalkOff)
+            .map(|b| b.entry_id.clone())
+            .collect();
+        for id in done_ids {
+            if planet.roam.get(&id).is_some_and(|r| r.x < HOME_HIDE_X) {
+                emit_walked_off(&id);
+            }
+        }
+    }
+    // Lazy packs (GO-ORBITTY-PLANET-BUDGET): a pack whose last expanded
+    // wearer collapsed (or left) drops its decoded bitmaps; the art paths
+    // stay so a re-expand re-decodes.
+    unload_dead_packs(&mut h);
+    // The habitat lock drops BEFORE the event-log appends — jsonl IO runs
+    // on a background thread, never on the AppKit thread under the lock.
+    drop(h);
+    sync_pose::flush_pose_events(pose_events);
+}

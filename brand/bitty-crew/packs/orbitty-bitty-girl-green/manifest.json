@@ -1,0 +1,11 @@
+{
+  "name": "Girl \u2014 Green",
+  "license": "Orbitty Season 1 (Bundled)",
+  "frames": [
+    "walk_0.png",
+    "walk_1.png",
+    "walk_2.png",
+    "walk_3.png"
+  ],
+  "role": "walker"
+}

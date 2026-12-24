@@ -1,0 +1,43 @@
+# gate_allowlist.txt: known /Users and .buzz literals (base 0b340f8 plus the stacked GOs).
+# Format: path<TAB>fixed-substring<TAB># reason
+# A git-grep hit is allowed only when its path matches and the line contains the substring
+# (case-insensitive, like the scan). Line numbers are not part of the match.
+# A reason containing TEMP must be removed once its line is gone: a stale TEMP entry fails the gate.
+# Other entries that match nothing only print a note (they may cover another branch's lines).
+# A reason may contain max=N (a positive integer). That entry may cover at most N hits;
+# one more fails the gate. Raising N is a deliberate, reviewable change. No max= means uncapped.
+src-tauri/src/bin/orbitty_mcp.rs	                    "description": "Optional file:// or https:// links. A bare /Users/… path is stored as a file URL.",	# help text: a bare /Users/ path
+src-tauri/src/bin/orbitty_mcp.rs	                "add": { "type": "string", "description": "URL to add (file://, https://, or a bare /Users/… path). Pass exactly one of add, rm, clear." },	# help text: a bare /Users/ path
+src-tauri/src/bin/orbittyctl/imp/usage.rs	(max 8). Only file:// and https:// are accepted; a bare /Users/… path	# help text: a bare /Users/ path
+src-tauri/src/board/card_links/norm.rs	//! A bare absolute `/Users/…` path is stored as a percent-encoded file URL.	# link normalization docs/tests (back-compat; not rewritten)
+src-tauri/src/board/card_links/norm.rs	/// `file://Users/x` (two slashes) is a common typo for `file:///Users/x`:	# link normalization docs/tests (back-compat; not rewritten)
+src-tauri/src/board/card_links/norm.rs	            // file://Users/example/x → /Users/example/x	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        let go = "/Users/example/Orbitty GOs/GO-ORBITTY-CARD-LINKS_2026-09-25.md";	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        let want = "file:///Users/example/Orbitty%20GOs/GO-ORBITTY-CARD-LINKS_2026-09-25.md";	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("file:///Users/example/Orbitty GOs/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            "file:///Users/example/Orbitty%20GOs/x.md"	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        assert!(normalize_link("file:///Users/example/../../etc/passwd").is_err());	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        let want = "file:///Users/example/Orbitty%20GOs/x.md";	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("file:///Users/example/Orbitty GOs/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("file:///Users/example/Orbitty%20GOs/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("file://Users/example/Orbitty GOs/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("FILE://Users/example/Orbitty%20GOs/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            normalize_link("/Users/example/x.md").unwrap(),	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	            "file:///Users/example/x.md"	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        let once = normalize_link("file://Users/example/Orbitty GOs/x.md").unwrap();	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/board/card_links/tests.rs	        assert!(normalize_link("file://Users/example/../../etc/passwd").is_err());	# placeholder home prefix (GO-ORBITTY-REPO-SCRUB; was a real account)
+src-tauri/src/windows/windows_mac_ax.rs	/// `file:///Users/…` (or `file://localhost/…`) → percent-decoded path that	# comment about file URLs
+src/lib/NeededRuleRow.svelte	  // rule while answering a Needed. Lock: ~/.buzz/PLANS/ORBITTY_NEEDED_RULES_LOCK_v0.md	# comment naming a lock doc under ~/.buzz/PLANS
+src/lib/mdLite.ts	// file://, https://, and bare /Users/… paths become <a data-link> spans	# comment about file URLs
+src/lib/mdLite.ts	// Already-escaped text. Only file:///…, https://…, and bare /Users/….	# comment about file URLs
+src-tauri/src/plans/dirs.rs	.buzz	# max=101 file-wide: .buzz refusal guards + tests (GO-STANDARD r4/r5)
+src-tauri/src/plans/mod.rs	.buzz	# max=101 file-wide: .buzz refusal guards + tests (GO-STANDARD r4/r5)
+src-tauri/src/plans/resolve.rs	.buzz	# max=101 file-wide: .buzz refusal guards + tests (GO-STANDARD r4/r5)
+src-tauri/src/plans/seal.rs	.buzz	# max=101 file-wide: .buzz refusal guards + tests (GO-STANDARD r4/r5)
+src-tauri/src/plans/tests.rs	.buzz	# max=101 file-wide: .buzz refusal guards + tests (GO-STANDARD r4/r5)
+src-tauri/src/agents/thin.rs	.buzz	# max=37 file-wide: THIN .buzz refusal guard + tests (MH-ARCHIVE)
+src-tauri/src/agents/thin_tests.rs	.buzz	# max=37 file-wide: THIN .buzz refusal guard + tests (MH-ARCHIVE)
+src-tauri/src/agents/actions.rs	.buzz	# max=6 file-wide: THIN door guard tests (MH-ARCHIVE)
+src/lib/mdLite.ts	|\/Users\/[A-Za-z0-9._~:/?#\[\]!$&'()*+,;=%-]+)/g;	# link regex for bare /Users/ paths (a /Users with no trailing slash)
+src-tauri/src/companion/policy_guard.rs	.buzz	# max=2 policy fence F6 rules.json (COMPANION-NO-POLICY-WRITES)
+src-tauri/src/coordinator/seat_git.rs	/users/	# seat id refusal: a home path is never a seat id (rule + hostile-id tests, GO-ORBITTY-SEAT-GIT-STAMP)

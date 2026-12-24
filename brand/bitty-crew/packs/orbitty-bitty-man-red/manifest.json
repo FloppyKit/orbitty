@@ -1,0 +1,11 @@
+{
+  "name": "Man \u2014 Red",
+  "license": "Orbitty Season 1 (Bundled)",
+  "frames": [
+    "walk_0.png",
+    "walk_1.png",
+    "walk_2.png",
+    "walk_3.png"
+  ],
+  "role": "walker"
+}
